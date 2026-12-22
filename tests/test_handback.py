@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -245,6 +247,218 @@ class HandbackTests(unittest.TestCase):
             req6_text = json.dumps(server.requests[6].get("messages", []))
             self.assertIn("[plan review]", req6_text)
             self.assertIn("Two reads failed", req6_text)
+
+    def _setup_sandbox(self, root: Path, server_url: str) -> tuple[Path, dict[str, str]]:
+        agent_dir = root / "agent"
+        workspace = root / "workspace"
+        agent_dir.mkdir()
+        workspace.mkdir()
+        (workspace / "a.txt").write_text("alpha\n", encoding="utf8")
+        (workspace / "b.txt").write_text("beta\n", encoding="utf8")
+        (agent_dir / "models.yml").write_text(
+            f"""providers:
+  mock:
+    baseUrl: {server_url}
+    apiKey: mock-key
+    api: openai-completions
+    models:
+      - id: planner
+        name: Mock Planner
+        reasoning: false
+        input: [text]
+        contextWindow: 64000
+        maxTokens: 4096
+        cost: {{ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }}
+      - id: executor
+        name: Mock Executor
+        reasoning: false
+        input: [text]
+        contextWindow: 64000
+        maxTokens: 4096
+        cost: {{ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }}
+""",
+            encoding="utf8",
+        )
+        (agent_dir / "config.yml").write_text(
+            """modelRoles:
+  default: mock/executor
+  slow: mock/planner
+""",
+            encoding="utf8",
+        )
+        env = os.environ.copy()
+        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+        env.pop("OMP_PROFILE", None)
+        return workspace, env
+
+    def test_off_by_default_and_tools_inactive(self) -> None:
+        def respond(_idx: int, body: dict) -> bytes:
+            return sse_text("PLAIN_OK", body.get("model", ""))
+
+        with MockLLMServer(respond) as server, tempfile.TemporaryDirectory(prefix="handback-test-") as tmp:
+            workspace, env = self._setup_sandbox(Path(tmp), server.url)
+            proc = subprocess.run(
+                [
+                    OMP_BIN,
+                    "-p",
+                    "Reply with PLAIN_OK.",
+                    "--model",
+                    "mock/executor",
+                    "--no-session",
+                    "--no-lsp",
+                    "--no-pty",
+                    "--no-extensions",
+                    "-e",
+                    str(EXTENSION_PATH),
+                    "--offline",
+                ],
+                cwd=str(workspace),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("PLAIN_OK", proc.stdout)
+            self.assertEqual([req.get("model") for req in server.requests], ["executor"])
+            tool_names = [t.get("function", {}).get("name") for t in server.requests[0].get("tools", [])]
+            self.assertNotIn("handback_execute", tool_names)
+            self.assertNotIn("handback_replan", tool_names)
+
+    def test_pure_question_stays_on_planner(self) -> None:
+        def respond(_idx: int, body: dict) -> bytes:
+            return sse_text("ANSWER_ONLY", body.get("model", ""))
+
+        with MockLLMServer(respond) as server, tempfile.TemporaryDirectory(prefix="handback-test-") as tmp:
+            workspace, env = self._setup_sandbox(Path(tmp), server.url)
+            proc = subprocess.run(
+                [
+                    OMP_BIN,
+                    "-p",
+                    "Explain what a mutex is.",
+                    "--model",
+                    "mock/executor",
+                    "--no-session",
+                    "--no-lsp",
+                    "--no-pty",
+                    "--no-extensions",
+                    "-e",
+                    str(EXTENSION_PATH),
+                    "--handback",
+                    "--offline",
+                ],
+                cwd=str(workspace),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("ANSWER_ONLY", proc.stdout)
+            self.assertEqual([req.get("model") for req in server.requests], ["planner"])
+            tool_names = [t.get("function", {}).get("name") for t in server.requests[0].get("tools", [])]
+            self.assertIn("handback_execute", tool_names)
+            self.assertIn("handback_replan", tool_names)
+
+    def test_scheduled_review_and_rpc_toggle(self) -> None:
+        def respond(idx: int, body: dict) -> bytes:
+            model = body.get("model", "")
+            if idx == 0:
+                return sse_tool_call("c_exec", "handback_execute", {"plan": "Read a.txt and b.txt."}, model)
+            if idx == 1:
+                return sse_tool_call("c_ra", "read", {"path": "a.txt"}, model)
+            if idx == 2:
+                return sse_tool_call("c_rb", "read", {"path": "b.txt"}, model)
+            if idx == 3:
+                # Scheduled review due after 2 exec steps: read must be blocked.
+                return sse_tool_call("c_blk", "read", {"path": "a.txt"}, model)
+            if idx == 4:
+                return sse_tool_call("c_rep", "handback_replan", {"report": "Read both files."}, model)
+            if idx == 5:
+                return sse_text("REVIEW_DONE", model)
+            return sse_text("AFTER_OFF", model)
+
+        with MockLLMServer(respond) as server, tempfile.TemporaryDirectory(prefix="handback-test-") as tmp:
+            workspace, env = self._setup_sandbox(Path(tmp), server.url)
+            process = subprocess.Popen(
+                [
+                    OMP_BIN,
+                    "--mode",
+                    "rpc",
+                    "--no-session",
+                    "--no-lsp",
+                    "--no-pty",
+                    "--no-extensions",
+                    "-e",
+                    str(EXTENSION_PATH),
+                    "--model",
+                    "mock/executor",
+                    "--offline",
+                ],
+                cwd=str(workspace),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf8",
+            )
+            frames: queue.Queue[dict] = queue.Queue()
+
+            def reader() -> None:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    try:
+                        frames.put(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+
+            threading.Thread(target=reader, daemon=True).start()
+            deadline = time.monotonic() + 60
+
+            def next_frame() -> dict:
+                return frames.get(timeout=max(0.1, deadline - time.monotonic()))
+
+            try:
+                while next_frame().get("type") != "ready":
+                    pass
+                assert process.stdin is not None
+                for cmd_id, payload, done_type in [
+                    ("1", {"type": "prompt", "message": "/handback on"}, "prompt_result"),
+                    ("2", {"type": "prompt", "message": "/handback every 2"}, "prompt_result"),
+                    ("3", {"type": "prompt", "message": "Read the files."}, "prompt_result"),
+                    ("4", {"type": "prompt", "message": "/handback off"}, "prompt_result"),
+                    ("5", {"type": "prompt", "message": "Now run off."}, "prompt_result"),
+                ]:
+                    process.stdin.write(json.dumps({**payload, "id": cmd_id}) + "\n")
+                    process.stdin.flush()
+                    while True:
+                        frame = next_frame()
+                        if frame.get("id") == cmd_id and frame.get("type") == done_type:
+                            break
+                        if frame.get("id") == cmd_id and frame.get("type") == "response" and not frame.get("success", False):
+                            self.fail(f"RPC command failed: {frame}")
+                process.stdin.close()
+                process.wait(timeout=10)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                for pipe in (process.stdin, process.stdout, process.stderr):
+                    if pipe is not None:
+                        pipe.close()
+
+            models = [req.get("model") for req in server.requests]
+            self.assertEqual(
+                models,
+                ["planner", "executor", "executor", "executor", "executor", "planner", "executor"],
+                f"unexpected sequence: {models}",
+            )
+            self.assertIn("Scheduled review reached after 2 execution steps", json.dumps(server.requests[4].get("messages", [])))
+            self.assertIn("[plan review]", json.dumps(server.requests[5].get("messages", [])))
+            after_off_tools = [t.get("function", {}).get("name") for t in server.requests[6].get("tools", [])]
+            self.assertNotIn("handback_execute", after_off_tools)
+            self.assertNotIn("handback_replan", after_off_tools)
 
 
 if __name__ == "__main__":
