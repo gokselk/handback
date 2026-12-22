@@ -1,0 +1,9 @@
+{
+	"name": "handback",
+	"version": "0.1.0",
+	"description": "Single-trajectory, bidirectional plan-execute orchestration for omp.",
+	"private": true,
+	"omp": {
+		"extensions": ["./index.ts"]
+	}
+}

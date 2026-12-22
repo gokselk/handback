@@ -1,0 +1,16 @@
+{
+	"name": "handback",
+	"owner": { "name": "gokselk" },
+	"metadata": {
+		"description": "Single-trajectory, bidirectional plan-execute orchestration for omp"
+	},
+	"plugins": [
+		{
+			"name": "handback",
+			"description": "Single-trajectory, bidirectional plan-execute orchestration for omp.",
+			"version": "0.1.0",
+			"source": "./plugins/handback",
+			"category": "development"
+		}
+	]
+}
