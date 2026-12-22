@@ -11,7 +11,9 @@ Single-trajectory, bidirectional plan–execute for [omp](https://github.com/can
    - **Execution step count** (`/handback every <N>`).
    - **User message sent mid-execution** (the executor hands back with a status report instead of acting on it; the planner reviews both).
 
-Both tools stay inactive (zero prompt overhead) when handback is off. State is persisted per session and ignored in subagents.
+When the planner and executor are the same model at the same effort, handback runs single-agent on that model: no phases, no hand-offs.
+
+Both tools stay inactive (zero prompt overhead) when handback is off or single-agent. State is persisted per session and ignored in subagents.
 
 ## Install
 

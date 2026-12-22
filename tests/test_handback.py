@@ -317,6 +317,16 @@ class HandbackTests(unittest.TestCase):
                 f"unexpected model sequence: {models}\nstdout={proc.stdout}\nstderr={proc.stderr}",
             )
 
+            # Each request opens with its own phase's instructions, at a fixed position.
+            plan_header = "Handback \\u2014 Plan mode"
+            exec_header = "Handback \\u2014 Execution mode"
+            for req in server.requests:
+                messages = req.get("messages", [])
+                expected, other = (plan_header, exec_header) if req.get("model") == "planner" else (exec_header, plan_header)
+                self.assertIn(expected, json.dumps(messages[1]))
+                self.assertEqual(json.dumps(messages).count(expected), 1)
+                self.assertNotIn(other, json.dumps(messages))
+
             # Confirm write was blocked in plan phase.
             req1_text = json.dumps(server.requests[1].get("messages", []))
             self.assertIn("Handback plan phase is read-only", req1_text)
@@ -330,7 +340,7 @@ class HandbackTests(unittest.TestCase):
             self.assertIn("[plan review]", req6_text)
             self.assertIn("Two reads failed", req6_text)
 
-    def _setup_sandbox(self, root: Path, server_url: str) -> tuple[Path, dict[str, str]]:
+    def _setup_sandbox(self, root: Path, server_url: str, planner_role: str = "mock/planner") -> tuple[Path, dict[str, str]]:
         agent_dir = root / "agent"
         workspace = root / "workspace"
         agent_dir.mkdir()
@@ -362,9 +372,9 @@ class HandbackTests(unittest.TestCase):
             encoding="utf8",
         )
         (agent_dir / "config.yml").write_text(
-            """modelRoles:
+            f"""modelRoles:
   default: mock/executor
-  slow: mock/planner
+  slow: {planner_role}
 """,
             encoding="utf8",
         )
@@ -372,6 +382,47 @@ class HandbackTests(unittest.TestCase):
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
         env.pop("OMP_PROFILE", None)
         return workspace, env
+
+    def test_same_planner_and_executor_runs_single_agent(self) -> None:
+        def respond(idx: int, body: dict) -> bytes:
+            model = body.get("model", "")
+            if idx == 0:
+                return sse_tool_call("c_w", "write", {"path": "out.txt", "content": "direct"}, model)
+            return sse_text("SINGLE_DONE", model)
+
+        with MockLLMServer(respond) as server, tempfile.TemporaryDirectory(prefix="handback-test-") as tmp:
+            workspace, env = self._setup_sandbox(Path(tmp), server.url, planner_role="mock/executor")
+            proc = subprocess.run(
+                [
+                    OMP_BIN,
+                    "-p",
+                    "Write out.txt.",
+                    "--model",
+                    "mock/executor",
+                    "--no-session",
+                    "--no-lsp",
+                    "--no-pty",
+                    "--no-extensions",
+                    "-e",
+                    str(EXTENSION_PATH),
+                    "--handback",
+                    "--offline",
+                ],
+                cwd=str(workspace),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("SINGLE_DONE", proc.stdout)
+            self.assertEqual([req.get("model") for req in server.requests], ["executor", "executor"])
+            self.assertEqual((workspace / "out.txt").read_text(encoding="utf8"), "direct")
+            for req in server.requests:
+                tool_names = [t.get("function", {}).get("name") for t in req.get("tools", [])]
+                self.assertNotIn("handback_execute", tool_names)
+                self.assertNotIn("handback_replan", tool_names)
+                self.assertNotIn("Handback \\u2014", json.dumps(req.get("messages", [])))
 
     def test_off_by_default_and_tools_inactive(self) -> None:
         def respond(_idx: int, body: dict) -> bytes:
