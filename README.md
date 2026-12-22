@@ -4,28 +4,71 @@ Single-trajectory, bidirectional plan–execute for [omp](https://github.com/can
 
 ## How it works
 
-1. **Plan phase** (planner model, default `@slow`): read-only (`edit`, `write`, `ast_edit` blocked). Explores, decides the approach, and calls `handback_execute({ plan, replanIf })`. Answers pure questions directly without handing off.
-2. **Execution phase** (executor model, default the session's starting model): executes the plan. Calls `handback_replan({ report })` when stuck, when an assumption breaks, or when `[plan review due]` blocks all other tools.
+1. **Plan phase** (planner model): editing tools are blocked and shell use is limited to observational commands. Explores, decides the approach, and calls `handback_execute({ plan, replanIf })`. Answers pure questions directly without handing off. Every new top-level prompt starts in this phase.
+2. **Execution phase** (executor model): executes the plan. Calls `handback_replan({ report })` when stuck, when an assumption breaks, or when `[plan review due]` blocks all other tools.
 3. **Automatic review triggers:**
-   - **2 consecutive tool failures** (configurable via `/handback failures <N>`).
-   - **12 execution steps** (configurable via `/handback every <N>`, `0` disables).
-   - **User message sent mid-execution** (interrupts the executor for a planner review).
+   - **Consecutive tool failures** (`/handback failures <N>`).
+   - **Execution step count** (`/handback every <N>`).
+   - **User message sent mid-execution** (the executor's next tool call is blocked until it hands back).
 
-Both `handback_execute` and `handback_replan` stay inactive (zero prompt overhead) when handback is off. State is persisted per session and ignored in subagents (`ctx.agent.kind === "main"` only).
+Both tools stay inactive (zero prompt overhead) when handback is off. State is persisted per session and ignored in subagents.
+
+## Install
+
+This repository is an omp marketplace named `handback`.
+
+### From GitHub
+
+```bash
+omp plugin marketplace add gokselk/handback
+omp plugin install handback@handback
+```
+
+### From a local clone
+
+```bash
+git clone https://github.com/gokselk/handback.git
+omp plugin marketplace add ./handback
+omp plugin install handback@handback
+```
+
+For development, link the plugin directory instead:
+
+```bash
+omp plugin link ./handback/plugins/handback
+```
+
+To try it once without installing:
+
+```bash
+omp -e ./handback/plugins/handback/index.ts --handback
+```
+
+### Update and uninstall
+
+```bash
+omp plugin marketplace update handback
+omp plugin upgrade handback@handback
+omp plugin uninstall handback@handback
+```
 
 ## Commands & flag
 
-- Start enabled: `omp --handback` (or load directly with `omp -e ~/Projects/handback/plugins/handback/index.ts`)
+Handback starts off. Turn it on per session with `/handback on`, or at startup with `omp --handback`.
+
+- `/handback` — `on` when off, `status` when on
 - `/handback on` — enable (captures current model as executor, switches to planner)
 - `/handback off` — disable and restore executor model
 - `/handback status` — show phase, models, counters
-- `/handback planner <spec>` — e.g. `@slow`, `antigravity/gemini-4-neon:xhigh`
-- `/handback executor <spec|auto>` — e.g. `@default`, `antigravity/gemini-helium:high`, or `auto`
-- `/handback every <N>` — scheduled review interval in execution tool calls (`0` disables)
+- `/handback planner <spec>` — planner model, e.g. `@slow` (default) or `<provider>/<model>:<effort>`
+- `/handback executor <spec|auto>` — executor model; `auto` (default) uses the session's starting model
+- `/handback every <N>` — scheduled review interval in execution tool calls (default `12`, `0` disables)
 - `/handback failures <N>` — consecutive tool failures before forced hand-back (default `2`)
 
-## Install locally
+## Tests
+
+Offline end-to-end tests run `omp` against a local mock LLM server (needs `omp` on `PATH` and Python 3):
 
 ```bash
-omp plugin link ~/Projects/handback/plugins/handback
+python -m unittest discover -s tests -v
 ```
