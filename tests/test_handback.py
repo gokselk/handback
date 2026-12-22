@@ -17,6 +17,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 EXTENSION_PATH = REPO_ROOT / "plugins" / "handback" / "index.ts"
 OMP_BIN = "omp"
 
+# Reported on every response so omp treats each model's prompt cache as warm, as a
+# caching provider would. omp only rebuilds a model's system prompt when its cache is cold.
+USAGE = {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 8}}
+
 
 def sse_text(text: str, model: str) -> bytes:
     chunk1 = {
@@ -32,7 +36,7 @@ def sse_text(text: str, model: str) -> bytes:
         "created": 1,
         "model": model,
         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        "usage": {**USAGE, "completion_tokens": 2, "total_tokens": 12},
     }
     return (
         f"data: {json.dumps(chunk1)}\n\n"
@@ -71,7 +75,7 @@ def sse_tool_call(call_id: str, name: str, arguments: dict, model: str) -> bytes
         "created": 1,
         "model": model,
         "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        "usage": {**USAGE, "completion_tokens": 5, "total_tokens": 15},
     }
     return (
         f"data: {json.dumps(chunk1)}\n\n"
@@ -209,6 +213,22 @@ class RpcSession:
 
 
 class HandbackTests(unittest.TestCase):
+    def assertCachePrefixPerModel(self, requests: list[dict]) -> None:
+        """Each request must extend the same model's previous request unchanged, so its prompt cache hits."""
+        previous: dict[str, dict] = {}
+        for i, req in enumerate(requests):
+            model = req.get("model", "")
+            prior = previous.get(model)
+            if prior is not None:
+                self.assertEqual(req.get("tools"), prior.get("tools"), f"request {i}: {model} tool list changed")
+                prior_messages = prior.get("messages", [])
+                self.assertEqual(
+                    req.get("messages", [])[: len(prior_messages)],
+                    prior_messages,
+                    f"request {i}: {model} prompt does not extend its previous request",
+                )
+            previous[model] = req
+
     def test_ping_pong_and_forced_replan(self) -> None:
         """Verifies plan->exec->2 failures->forced replan->plan->done on one trajectory."""
 
@@ -326,6 +346,8 @@ class HandbackTests(unittest.TestCase):
                 self.assertIn(expected, json.dumps(messages[1]))
                 self.assertEqual(json.dumps(messages).count(expected), 1)
                 self.assertNotIn(other, json.dumps(messages))
+
+            self.assertCachePrefixPerModel(server.requests)
 
             # Confirm write was blocked in plan phase.
             req1_text = json.dumps(server.requests[1].get("messages", []))
@@ -528,9 +550,8 @@ class HandbackTests(unittest.TestCase):
             )
             self.assertIn("Scheduled review reached after 2 execution steps", json.dumps(server.requests[4].get("messages", [])))
             self.assertIn("[plan review]", json.dumps(server.requests[5].get("messages", [])))
-            after_off_tools = [t.get("function", {}).get("name") for t in server.requests[6].get("tools", [])]
-            self.assertNotIn("handback_execute", after_off_tools)
-            self.assertNotIn("handback_replan", after_off_tools)
+            # Off: no phase instructions. omp may keep the tools listed while the cache is warm.
+            self.assertNotIn("Handback \\u2014", json.dumps(server.requests[6].get("messages", [])))
 
     def test_user_steer_mid_execution_hands_back_with_report(self) -> None:
         exec_started = threading.Event()
@@ -582,6 +603,7 @@ class HandbackTests(unittest.TestCase):
             self.assertIn("[plan review]", req3_text)
             self.assertIn("b.txt not read yet", req3_text)
             self.assertIn("The user sent a message while execution was running.", req3_text)
+            self.assertCachePrefixPerModel(server.requests)
 
 
 if __name__ == "__main__":
