@@ -214,6 +214,9 @@ function captureCurrentExecutorIfUnset(pi: ExtensionAPI, ctx: ExtensionContext, 
 export default function handbackExtension(pi: ExtensionAPI): void {
 	const z = pi.zod;
 	let state: HandbackState = freshState(false);
+	// True between agent_start and agent_end. A user message delivered while a
+	// run is live fires before_agent_start without a new agent_start.
+	let running = false;
 
 	pi.registerFlag("handback", {
 		description: "Enable bidirectional planner/executor orchestration (handback) at startup",
@@ -265,18 +268,33 @@ export default function handbackExtension(pi: ExtensionAPI): void {
 		persist();
 	});
 
-	pi.on("input", async (_event, ctx) => {
-		if (!state.enabled || ctx.agent.kind !== "main") return undefined;
-		if (state.phase === "exec" && !ctx.isIdle()) {
-			state.reviewDue = true;
-			state.reviewReason = "The user sent a message while execution was running.";
-			persist();
-		}
-		return undefined;
+	pi.on("agent_start", async () => {
+		running = true;
+	});
+
+	pi.on("agent_end", async () => {
+		running = false;
 	});
 
 	pi.on("before_agent_start", async (_event, ctx) => {
 		if (!state.enabled || ctx.agent.kind !== "main") return undefined;
+		if (running) {
+			// A user message arrived mid-run. The planner already owns a plan-phase run;
+			// in execution, the executor reports first so the planner reviews both.
+			if (state.phase === "plan") return undefined;
+			state.reviewDue = true;
+			state.reviewReason = "The user sent a message while execution was running.";
+			persist();
+			return {
+				message: {
+					customType: "handback-review",
+					content: `[plan review due] The user sent the message above while you were working. Every user message is handled by the planner, so do not act on it yourself. Call \`${REPLAN_TOOL}\` now with what is done, what was verified, and what remains; other tools are refused until you do.`,
+					display: false,
+					details: { phase: "exec" },
+					attribution: "agent",
+				},
+			};
+		}
 		captureCurrentExecutorIfUnset(pi, ctx, state);
 		// Every new top-level prompt starts fresh in plan mode.
 		state.phase = "plan";
@@ -461,7 +479,7 @@ export default function handbackExtension(pi: ExtensionAPI): void {
 				params.report.trim(),
 				"</executor_report>",
 				"",
-				`Inspect state, decide the next step, and either finish directly or call \`${PLAN_TOOL}\` with an updated plan.`,
+				`Review the execution against the plan and any new user message above, then either finish directly or call \`${PLAN_TOOL}\` with the remaining steps or a corrected plan.`,
 			].join("\n");
 			return {
 				content: [{ type: "text", text: review }],

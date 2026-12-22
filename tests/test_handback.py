@@ -126,6 +126,88 @@ class MockLLMServer:
             self._server.server_close()
 
 
+class RpcSession:
+    """omp in RPC mode with a background reader that queues JSON frames."""
+
+    def __init__(self, test: unittest.TestCase, cwd: Path, env: dict[str, str]) -> None:
+        self._test = test
+        self._process = subprocess.Popen(
+            [
+                OMP_BIN,
+                "--mode",
+                "rpc",
+                "--no-session",
+                "--no-lsp",
+                "--no-pty",
+                "--no-extensions",
+                "-e",
+                str(EXTENSION_PATH),
+                "--model",
+                "mock/executor",
+                "--offline",
+            ],
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf8",
+        )
+        self._frames: queue.Queue[dict] = queue.Queue()
+        self._deadline = time.monotonic() + 60
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        assert self._process.stdout is not None
+        for line in self._process.stdout:
+            try:
+                self._frames.put(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+
+    def _next_frame(self) -> dict:
+        return self._frames.get(timeout=max(0.1, self._deadline - time.monotonic()))
+
+    def __enter__(self) -> "RpcSession":
+        while self._next_frame().get("type") != "ready":
+            pass
+        return self
+
+    def send(self, cmd_id: str, payload: dict) -> None:
+        assert self._process.stdin is not None
+        self._process.stdin.write(json.dumps({**payload, "id": cmd_id}) + "\n")
+        self._process.stdin.flush()
+
+    def wait_for(self, cmd_id: str, frame_type: str) -> dict:
+        while True:
+            frame = self._next_frame()
+            if frame.get("id") != cmd_id:
+                continue
+            if frame.get("type") == frame_type:
+                return frame
+            if frame.get("type") == "response" and not frame.get("success", False):
+                self._test.fail(f"RPC command failed: {frame}")
+
+    def prompt(self, cmd_id: str, message: str) -> None:
+        self.send(cmd_id, {"type": "prompt", "message": message})
+        self.wait_for(cmd_id, "prompt_result")
+
+    def __exit__(self, *exc: object) -> None:
+        process = self._process
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+            process.wait(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+
 class HandbackTests(unittest.TestCase):
     def test_ping_pong_and_forced_replan(self) -> None:
         """Verifies plan->exec->2 failures->forced replan->plan->done on one trajectory."""
@@ -380,73 +462,12 @@ class HandbackTests(unittest.TestCase):
 
         with MockLLMServer(respond) as server, tempfile.TemporaryDirectory(prefix="handback-test-") as tmp:
             workspace, env = self._setup_sandbox(Path(tmp), server.url)
-            process = subprocess.Popen(
-                [
-                    OMP_BIN,
-                    "--mode",
-                    "rpc",
-                    "--no-session",
-                    "--no-lsp",
-                    "--no-pty",
-                    "--no-extensions",
-                    "-e",
-                    str(EXTENSION_PATH),
-                    "--model",
-                    "mock/executor",
-                    "--offline",
-                ],
-                cwd=str(workspace),
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf8",
-            )
-            frames: queue.Queue[dict] = queue.Queue()
-
-            def reader() -> None:
-                assert process.stdout is not None
-                for line in process.stdout:
-                    try:
-                        frames.put(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
-
-            threading.Thread(target=reader, daemon=True).start()
-            deadline = time.monotonic() + 60
-
-            def next_frame() -> dict:
-                return frames.get(timeout=max(0.1, deadline - time.monotonic()))
-
-            try:
-                while next_frame().get("type") != "ready":
-                    pass
-                assert process.stdin is not None
-                for cmd_id, payload, done_type in [
-                    ("1", {"type": "prompt", "message": "/handback on"}, "prompt_result"),
-                    ("2", {"type": "prompt", "message": "/handback every 2"}, "prompt_result"),
-                    ("3", {"type": "prompt", "message": "Read the files."}, "prompt_result"),
-                    ("4", {"type": "prompt", "message": "/handback off"}, "prompt_result"),
-                    ("5", {"type": "prompt", "message": "Now run off."}, "prompt_result"),
-                ]:
-                    process.stdin.write(json.dumps({**payload, "id": cmd_id}) + "\n")
-                    process.stdin.flush()
-                    while True:
-                        frame = next_frame()
-                        if frame.get("id") == cmd_id and frame.get("type") == done_type:
-                            break
-                        if frame.get("id") == cmd_id and frame.get("type") == "response" and not frame.get("success", False):
-                            self.fail(f"RPC command failed: {frame}")
-                process.stdin.close()
-                process.wait(timeout=10)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=5)
-                for pipe in (process.stdin, process.stdout, process.stderr):
-                    if pipe is not None:
-                        pipe.close()
+            with RpcSession(self, workspace, env) as rpc:
+                rpc.prompt("1", "/handback on")
+                rpc.prompt("2", "/handback every 2")
+                rpc.prompt("3", "Read the files.")
+                rpc.prompt("4", "/handback off")
+                rpc.prompt("5", "Now run off.")
 
             models = [req.get("model") for req in server.requests]
             self.assertEqual(
@@ -459,6 +480,57 @@ class HandbackTests(unittest.TestCase):
             after_off_tools = [t.get("function", {}).get("name") for t in server.requests[6].get("tools", [])]
             self.assertNotIn("handback_execute", after_off_tools)
             self.assertNotIn("handback_replan", after_off_tools)
+
+    def test_user_steer_mid_execution_hands_back_with_report(self) -> None:
+        exec_started = threading.Event()
+        release_exec = threading.Event()
+
+        def respond(idx: int, body: dict) -> bytes:
+            model = body.get("model", "")
+            if idx == 0:
+                return sse_tool_call("c_exec", "handback_execute", {"plan": "Read a.txt then b.txt."}, model)
+            if idx == 1:
+                # Hold the executor's first request until the user's steer is queued.
+                exec_started.set()
+                release_exec.wait(timeout=30)
+                return sse_tool_call("c_ra", "read", {"path": "a.txt"}, model)
+            if idx == 2:
+                return sse_tool_call("c_rep", "handback_replan", {"report": "Read a.txt; b.txt not read yet."}, model)
+            if idx == 3:
+                return sse_tool_call("c_exec2", "handback_execute", {"plan": "Read b.txt only."}, model)
+            if idx == 4:
+                # Executor ends the run while still in the execution phase.
+                return sse_text("EXEC_DONE", model)
+            return sse_text("IDLE_PLANNED", model)
+
+        with MockLLMServer(respond) as server, tempfile.TemporaryDirectory(prefix="handback-test-") as tmp:
+            workspace, env = self._setup_sandbox(Path(tmp), server.url)
+            with RpcSession(self, workspace, env) as rpc:
+                rpc.prompt("1", "/handback on")
+                rpc.send("2", {"type": "prompt", "message": "Read the files."})
+                self.assertTrue(exec_started.wait(timeout=30), "executor request never arrived")
+                rpc.send("3", {"type": "steer", "message": "Actually, only read b.txt."})
+                rpc.wait_for("3", "response")
+                release_exec.set()
+                rpc.wait_for("2", "prompt_result")
+                rpc.prompt("4", "Thanks, anything else?")
+
+            models = [req.get("model") for req in server.requests]
+            self.assertEqual(
+                models,
+                ["planner", "executor", "executor", "planner", "executor", "planner"],
+                f"unexpected sequence: {models}",
+            )
+            # The in-flight read ran; the executor then saw the user message and the hand-back request.
+            req2_text = json.dumps(server.requests[2].get("messages", []))
+            self.assertIn("alpha", req2_text)
+            self.assertIn("Actually, only read b.txt.", req2_text)
+            self.assertIn("The user sent the message above while you were working", req2_text)
+            # The planner reviews the executor's report.
+            req3_text = json.dumps(server.requests[3].get("messages", []))
+            self.assertIn("[plan review]", req3_text)
+            self.assertIn("b.txt not read yet", req3_text)
+            self.assertIn("The user sent a message while execution was running.", req3_text)
 
 
 if __name__ == "__main__":

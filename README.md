@@ -9,7 +9,7 @@ Single-trajectory, bidirectional plan–execute for [omp](https://github.com/can
 3. **Automatic review triggers:**
    - **Consecutive tool failures** (`/handback failures <N>`).
    - **Execution step count** (`/handback every <N>`).
-   - **User message sent mid-execution** (the executor's next tool call is blocked until it hands back).
+   - **User message sent mid-execution** (the executor hands back with a status report instead of acting on it; the planner reviews both).
 
 Both tools stay inactive (zero prompt overhead) when handback is off. State is persisted per session and ignored in subagents.
 
